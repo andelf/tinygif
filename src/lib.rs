@@ -711,188 +711,198 @@ impl<C> defmt::Format for Frame<'_, C> {
     }
 }
 
-/// A streaming GIF decoder that reads from an iterator.
-pub struct GifIter<I, C = Rgb888> {
+/// A GIF decoder that reads bytes from an iterator, one frame at a time.
+pub struct GifIter<I, C = Rgb888, const N: usize = 4096> {
     iter: I,
     header: Header,
     global_color_table: Option<heapless::Vec<u8, 768>>,
-    buffer: heapless::Vec<u8, 4096>,
+    buffer: heapless::Vec<u8, N>,
     frame_index: usize,
     color_type: PhantomData<C>,
 }
 
+fn next_byte<I: Iterator<Item = u8>>(iter: &mut I) -> Result<u8, ParseError> {
+    iter.next().ok_or(ParseError::UnexpectedEndOfFile)
+}
+
 fn read_le_u16<I: Iterator<Item = u8>>(iter: &mut I) -> Result<u16, ParseError> {
-    let b0 = iter.next().ok_or(ParseError::UnexpectedEndOfFile)?;
-    let b1 = iter.next().ok_or(ParseError::UnexpectedEndOfFile)?;
-    Ok((b0 as u16) | ((b1 as u16) << 8))
+    let lo = next_byte(iter)? as u16;
+    let hi = next_byte(iter)? as u16;
+    Ok(lo | (hi << 8))
 }
 
 fn skip_subblocks<I: Iterator<Item = u8>>(iter: &mut I) -> Result<(), ParseError> {
     loop {
-        let len = iter.next().ok_or(ParseError::UnexpectedEndOfFile)?;
+        let len = next_byte(iter)?;
         if len == 0 {
             return Ok(());
         }
         for _ in 0..len {
-            iter.next().ok_or(ParseError::UnexpectedEndOfFile)?;
+            next_byte(iter)?;
         }
     }
 }
 
-impl<I: Iterator<Item = u8>, C: PixelColor> GifIter<I, C> {
-    /// Creates a new `GifIter` from an iterator over `u8`.
+fn push_byte<const N: usize>(
+    buffer: &mut heapless::Vec<u8, N>,
+    byte: u8,
+) -> Result<(), ParseError> {
+    buffer.push(byte).map_err(|_| ParseError::FrameTooLarge)
+}
+
+fn skip_to_image<I: Iterator<Item = u8>>(
+    iter: &mut I,
+    ctrl: &mut Option<GraphicControl>,
+) -> Result<bool, ParseError> {
+    loop {
+        match next_byte(iter)? {
+            0x21 => match next_byte(iter)? {
+                0xf9 => {
+                    if next_byte(iter)? != 4 {
+                        return Err(ParseError::InvalidConstSizeBytes);
+                    }
+                    let flags = next_byte(iter)?;
+                    let delay_centis = read_le_u16(iter)?;
+                    let transparent_color_index = next_byte(iter)?;
+                    if next_byte(iter)? != 0 {
+                        return Err(ParseError::InvalidByte);
+                    }
+                    *ctrl = Some(GraphicControl {
+                        is_transparent: flags & 1 != 0,
+                        transparent_color_index,
+                        delay_centis,
+                    });
+                }
+                0x01 | 0xfe | 0xff => skip_subblocks(iter)?,
+                _ => return Err(ParseError::InvalidExtensionLabel),
+            },
+            0x2c => return Ok(true),
+            0x3b => return Ok(false),
+            0x00 => {}
+            _ => return Err(ParseError::InvalidByte),
+        }
+    }
+}
+
+impl<I: Iterator<Item = u8>, C: PixelColor, const N: usize> GifIter<I, C, N> {
     pub fn from_iter(mut iter: I) -> Result<Self, ParseError> {
-        let mut magic = [0u8; 3];
-        magic[0] = iter.next().ok_or(ParseError::UnexpectedEndOfFile)?;
-        magic[1] = iter.next().ok_or(ParseError::UnexpectedEndOfFile)?;
-        magic[2] = iter.next().ok_or(ParseError::UnexpectedEndOfFile)?;
-        if &magic != b"GIF" {
-            return Err(ParseError::InvalidFileSignature(magic));
+        let mut signature = [0u8; 3];
+        for byte in &mut signature {
+            *byte = next_byte(&mut iter)?;
+        }
+        if &signature != b"GIF" {
+            return Err(ParseError::InvalidFileSignature(signature));
         }
 
-        let mut ver = [0u8; 3];
-        ver[0] = iter.next().ok_or(ParseError::UnexpectedEndOfFile)?;
-        ver[1] = iter.next().ok_or(ParseError::UnexpectedEndOfFile)?;
-        ver[2] = iter.next().ok_or(ParseError::UnexpectedEndOfFile)?;
-        let version = if &ver == b"87a" {
-            Version::V87a
-        } else if &ver == b"89a" {
-            Version::V89a
-        } else {
-            return Err(ParseError::InvalidFileSignature(magic));
+        let mut version_bytes = [0u8; 3];
+        for byte in &mut version_bytes {
+            *byte = next_byte(&mut iter)?;
+        }
+        let version = match &version_bytes {
+            b"87a" => Version::V87a,
+            b"89a" => Version::V89a,
+            _ => return Err(ParseError::InvalidFileSignature(signature)),
         };
 
         let width = read_le_u16(&mut iter)?;
         let height = read_le_u16(&mut iter)?;
-        let flags = iter.next().ok_or(ParseError::UnexpectedEndOfFile)?;
-        let has_global_color_table = flags & 0b1000_0000 != 0;
-        let global_color_table_size = if has_global_color_table {
-            2_usize.pow(((flags & 0b0000_0111) + 1) as u32) * 3
+        let flags = next_byte(&mut iter)?;
+        let has_global_color_table = flags & 0x80 != 0;
+        let color_resolution = (flags & 0x70) >> 4;
+        let bg_color_index = next_byte(&mut iter)?;
+        next_byte(&mut iter)?;
+
+        let table_len = if has_global_color_table {
+            (2usize << ((flags & 0x07) as u32)) * 3
         } else {
             0
         };
-        let color_resolution = (flags & 0b0111_0000) >> 4;
-        let bg_color_index = iter.next().ok_or(ParseError::UnexpectedEndOfFile)?;
-        iter.next().ok_or(ParseError::UnexpectedEndOfFile)?; // pixel aspect ratio
-
-        let mut gct_buf = heapless::Vec::new();
-        if global_color_table_size > 0 {
-            gct_buf.resize(global_color_table_size, 0).map_err(|_| ParseError::UnsupportedHeaderLength(0))?;
-            for b in gct_buf.iter_mut() {
-                *b = iter.next().ok_or(ParseError::UnexpectedEndOfFile)?;
-            }
+        let mut global_color_table = heapless::Vec::new();
+        for _ in 0..table_len {
+            global_color_table
+                .push(next_byte(&mut iter)?)
+                .map_err(|_| ParseError::UnsupportedHeaderLength(table_len as u32))?;
         }
-
-        let header = Header {
-            version,
-            width,
-            height,
-            has_global_color_table,
-            color_resolution,
-            bg_color_index,
-        };
 
         Ok(Self {
             iter,
-            header,
-            global_color_table: if global_color_table_size > 0 { Some(gct_buf) } else { None },
+            header: Header {
+                version,
+                width,
+                height,
+                has_global_color_table,
+                color_resolution,
+                bg_color_index,
+            },
+            global_color_table: if table_len > 0 {
+                Some(global_color_table)
+            } else {
+                None
+            },
             buffer: heapless::Vec::new(),
             frame_index: 0,
             color_type: PhantomData,
         })
     }
-}
 
-impl<I: Iterator<Item = u8>, C: PixelColor> Iterator for GifIter<I, C> {
-    type Item = Frame<'_, C>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let mut graphic_ctrl: Option<GraphicControl> = None;
-
-        // 1. Find Graphic Control (0x21 0xf9) or Image Block (0x2c)
-        loop {
-            let marker = self.iter.next()?;
-            if marker == 0x21 {
-                let ext_label = self.iter.next()?;
-                if ext_label == 0xf9 {
-                    let block_size = self.iter.next()?;
-                    if block_size == 4 {
-                        let flags = self.iter.next()?;
-                        let delay = read_le_u16(&mut self.iter).ok()?;
-                        let trans_color = self.iter.next()?;
-                        let term = self.iter.next()?;
-                        if term == 0 {
-                            graphic_ctrl = Some(GraphicControl {
-                                is_transparent: flags & 1 != 0,
-                                transparent_color_index: trans_color,
-                                delay_centis: delay,
-                            });
-                        }
-                    }
-                } else {
-                    if let Err(_) = skip_subblocks(&mut self.iter) {
-                        return None;
-                    }
-                }
-            } else if marker == 0x2c {
-                break;
-            } else if marker == 0x3b {
-                return None;
-            }
+    /// Returns the next frame, borrowing it until the following call.
+    pub fn next_frame(&mut self) -> Result<Option<Frame<'_, C>>, ParseError> {
+        let mut ctrl = None;
+        if !skip_to_image(&mut self.iter, &mut ctrl)? {
+            return Ok(None);
         }
 
-        let ctrl = graphic_ctrl.unwrap_or(GraphicControl {
-            is_transparent: false,
-            transparent_color_index: 0,
-            delay_centis: 0,
-        });
-
-        // 2. Parse Image Descriptor
-        let _left = read_le_u16(&mut self.iter).ok()?;
-        let _top = read_le_u16(&mut self.iter).ok()?;
-        let _width = read_le_u16(&mut self.iter).ok()?;
-        let _height = read_le_u16(&mut self.iter).ok()?;
-        let flags = self.iter.next()?;
-        let has_local_color_table = flags & 0b1000_0000 != 0;
-        let local_color_table_size = if has_local_color_table {
-            2_usize.pow(((flags & 0b0000_0111) + 1) as u32) * 3
+        self.buffer.clear();
+        push_byte(&mut self.buffer, 0x2c)?;
+        for _ in 0..8 {
+            let byte = next_byte(&mut self.iter)?;
+            push_byte(&mut self.buffer, byte)?;
+        }
+        let flags = next_byte(&mut self.iter)?;
+        push_byte(&mut self.buffer, flags)?;
+        let local_table_len = if flags & 0x80 != 0 {
+            (2usize << ((flags & 0x07) as u32)) * 3
         } else {
             0
         };
-
-        // Skip local color table bytes (Frame::draw will parse it from raw_data)
-        for _ in 0..local_color_table_size {
-            self.iter.next()?;
+        for _ in 0..local_table_len {
+            let byte = next_byte(&mut self.iter)?;
+            push_byte(&mut self.buffer, byte)?;
         }
-
-        let _lzw_min_code_size = self.iter.next()?;
-
-        // 3. Read image data sub-blocks into buffer
-        self.buffer.clear();
+        let min_code_size = next_byte(&mut self.iter)?;
+        push_byte(&mut self.buffer, min_code_size)?;
         loop {
-            let len = self.iter.next()?;
-            self.buffer.push(len).unwrap();
+            let len = next_byte(&mut self.iter)?;
+            push_byte(&mut self.buffer, len)?;
             if len == 0 {
                 break;
             }
             for _ in 0..len {
-                self.buffer.push(self.iter.next()?).unwrap();
+                let byte = next_byte(&mut self.iter)?;
+                push_byte(&mut self.buffer, byte)?;
             }
         }
 
-        let frame_index = self.frame_index;
-        self.frame_index += 1;
-
-        Some(Frame {
+        let ctrl = ctrl.unwrap_or(GraphicControl {
+            is_transparent: false,
+            transparent_color_index: 0,
+            delay_centis: 0,
+        });
+        let frame = Frame {
             delay_centis: ctrl.delay_centis,
             is_transparent: ctrl.is_transparent,
             transparent_color_index: ctrl.transparent_color_index,
-            global_color_table: self.global_color_table.as_ref().map(|v| ColorTable::new(v)),
+            global_color_table: self
+                .global_color_table
+                .as_ref()
+                .map(|table| ColorTable::new(table)),
             header: &self.header,
             raw_data: &self.buffer,
-            frame_index,
+            frame_index: self.frame_index,
             _marker: PhantomData,
-        })
+        };
+        self.frame_index += 1;
+        Ok(Some(frame))
     }
 }
 
@@ -926,6 +936,9 @@ pub enum ParseError {
 
     /// Current size bytes should be a constant.
     InvalidConstSizeBytes,
+
+    /// The frame does not fit in the streaming decoder's buffer.
+    FrameTooLarge,
 
     InvalidExtensionLabel,
 }
