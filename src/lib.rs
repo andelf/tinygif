@@ -556,7 +556,11 @@ pub struct Frame<'a, C> {
 
 impl<'a, C> OriginDimensions for Frame<'a, C> {
     fn size(&self) -> Size {
-        Size::new(self.header.width as _, self.header.height as _)
+        let offset = self.transform.unwrap_or_default();
+        Size::new(
+            self.header.width as u32 + offset.x.max(0) as u32,
+            self.header.height as u32 + offset.y.max(0) as u32,
+        )
     }
 }
 
@@ -566,12 +570,12 @@ where
 {
     fn translate(&self, by: Point) -> Self {
         let mut frame = self.clone();
-        frame.transform = Some(by);
+        frame.transform = Some(frame.transform.unwrap_or_default() + by);
         frame
     }
 
     fn translate_mut(&mut self, by: Point) -> &mut Self {
-        self.transform = Some(by);
+        self.transform = Some(self.transform.unwrap_or_default() + by);
         self
     }
 }
@@ -615,6 +619,7 @@ where
                     let mut decoder = lzw::Decoder::new(raw_image_data, lzw_min_code_size);
 
                     let mut idx: u32 = 0;
+                    let offset = self.transform.unwrap_or_default();
 
                     while let Ok(Some(decoded)) = decoder.decode_next() {
                         target.draw_iter(decoded.iter().filter_map(|&color_index| {
@@ -623,18 +628,15 @@ where
                                 idx += 1;
                                 return None;
                             }
-                            let mut x = left + (idx % u32::from(width)) as u16;
-                            let mut y = top + (idx / u32::from(width)) as u16;
-
-                            if let Some(transform) = self.transform {
-                                x = (x as i32 + transform.x) as u16;
-                                y = (y as i32 + transform.y) as u16;
+                            let x = i32::from(left) + (idx % u32::from(width)) as i32 + offset.x;
+                            let y = i32::from(top) + (idx / u32::from(width)) as i32 + offset.y;
+                            idx += 1;
+                            if x < 0 || y < 0 {
+                                return None;
                             }
 
-                            idx += 1;
-
                             let color = color_table.get(color_index).unwrap();
-                            Some(Pixel(Point::new(x as i32, y as i32), color.into()))
+                            Some(Pixel(Point::new(x, y), color.into()))
                         }))?;
                     }
                 }
@@ -682,6 +684,7 @@ where
                     let mut decoder = lzw::Decoder::new(raw_image_data, lzw_min_code_size);
 
                     let mut idx: u32 = 0;
+                    let offset = self.transform.unwrap_or_default();
 
                     while let Ok(Some(decoded)) = decoder.decode_next() {
                         target.draw_iter(decoded.iter().filter_map(|&color_index| {
@@ -690,11 +693,11 @@ where
                                 return None;
                             }
 
-                            let x = left + (idx % u32::from(width)) as u16;
-                            let y = top + (idx / u32::from(width)) as u16;
+                            let x = i32::from(left) + (idx % u32::from(width)) as i32 + offset.x;
+                            let y = i32::from(top) + (idx / u32::from(width)) as i32 + offset.y;
                             idx += 1;
 
-                            let pt = Point::new(x as i32, y as i32);
+                            let pt = Point::new(x, y);
                             if area.contains(pt) {
                                 let color = color_table.get(color_index).unwrap();
                                 Some(Pixel(pt, color.into()))
