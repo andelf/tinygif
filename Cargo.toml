@@ -1,6 +1,6 @@
 [package]
 name = "tinygif"
-version = "0.0.4"
+version = "0.0.5"
 edition = "2021"
 authors = ["Andelf <andelf@gmail.com>"]
 repository = "https://github.com/andelf/tinygif"
@@ -11,6 +11,16 @@ description = "No-std, high memory footprint GIF image loader"
 keywords = ["graphics", "embedded-graphics", "gif", "animation", "image"]
 readme = "README.md"
 license = "MIT/Apache-2.0"
+include = [
+    "Cargo.toml",
+    "README.md",
+    "LICENSE-APACHE",
+    "LICENSE-MIT",
+    "src/**",
+    "tests/**",
+    "benches/**",
+    "assets/**",
+]
 
 [dependencies]
 defmt = { version = "1.0", optional = true }
