@@ -928,6 +928,7 @@ impl<I: Iterator<Item = u8>, C: PixelColor, const N: usize> GifIter<I, C, N> {
             header: &self.header,
             raw_data: &self.buffer,
             frame_index: self.frame_index,
+            transform: None,
             _marker: PhantomData,
         };
         self.frame_index += 1;
